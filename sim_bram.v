@@ -4,7 +4,7 @@ input [11:0] addr;
 output reg [15:0] dout;
 reg [15:0] ram [0:2743]; 
 initial begin
-    $readmemh("data2.mem", ram);
+    $readmemh("data.mem", ram);
 end
 always @(posedge clk) begin
     dout <= ram[addr];
