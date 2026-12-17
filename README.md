@@ -5,7 +5,7 @@ The design uses a **401-tap linear-phase FIR band-pass filter (0.5-40 Hz)**, the
 
 > **Disclaimer:** this is an academic prototype for learning and screening-style alerts. It is **not a medical device** and must not be used for diagnosis.
 
----
+--- 
 
 ## Table of contents
 1. [Key features](#key-features)
