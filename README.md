@@ -1,310 +1,246 @@
-# FPGA-based-cardic-alert-system
-FPGA-ready Verilog pipeline implementing Pan-Tompkins QRS detection with adaptive thresholding and RR-interval based arrhythmia classification (Normal/Tachy/Brady/Irregular). Multi-patient MIT-BIH ECG simulation with LED alerts.
- 
-# ❤️ Real-Time ECG Arrhythmia Detection using Pan-Tompkins Algorithm (Verilog / FPGA)
+# FPGA-Based ECG Arrhythmia Detection System
 
-A hardware implementation of the **Pan-Tompkins QRS detection algorithm** for real-time R-peak (heartbeat) detection and arrhythmia classification (Tachycardia / Bradycardia / Irregular Rhythm / Normal), written in Verilog and targeted at FPGA boards (e.g. Xilinx Nexys/Basys series).
+Real-time ECG arrhythmia detection and classification in **Verilog HDL** on a **Nexys A7-100T (Artix-7 XC7A100T)** FPGA.
+The design uses a **401-tap linear-phase FIR band-pass filter (0.5-40 Hz)**, the **Pan-Tompkins** QRS detection chain, an **adaptive threshold** R-peak detector and an **RR-interval classifier**. It labels the rhythm as **Tachycardia, Bradycardia, Irregular or Normal** and shows the result on the board LEDs. The design was tested on all 48 records of the **MIT-BIH Arrhythmia Database** (360 Hz).
 
-The system reads pre-recorded ECG waveforms from on-chip memory, runs them through a 4-stage DSP pipeline (Low-Pass Filter → Derivative → Squaring → Moving Window Integration), detects R-peaks using an adaptive thresholding scheme, and classifies the heart rhythm based on beat-to-beat timing — all in real hardware, with switches to select the ECG pattern and LEDs to display the diagnosis.
-   
----   
-     
-## Table of Contents
+> **Disclaimer:** this is an academic prototype for learning and screening-style alerts. It is **not a medical device** and must not be used for diagnosis.
 
-1. [Overview](#overview)
-2. [Features](#features)
-3. [System Architecture](#system-architecture)
-4. [File Hierarchy](#file-hierarchy)
-5. [Module-by-Module Description](#module-by-module-description)
-   - [1. top_pt_system](#1-top_pt_system-top-level-module)
-   - [2. sim_bram](#2-sim_bram-ecg-data-memory)
-   - [3. pan_tompkins_processor](#3-pan_tompkins_processor-dsp-front-end)
-   - [4. adaptive_threshold](#4-adaptive_threshold-r-peak-detection)
-   - [5. arrhythmia_classifier](#5-arrhythmia_classifier-diagnosis)
-6. [Key Design Parameters](#key-design-parameters)
-7. [Hardware I/O Mapping](#hardware-io-mapping)
-8. [How to Simulate (Icarus Verilog)](#how-to-simulate-icarus-verilog)
-9. [How to Run on FPGA Hardware](#how-to-run-on-fpga-hardware)
-10. [Design Notes & Hardware-Efficiency Tricks](#design-notes--hardware-efficiency-tricks)
-11. [Limitations / Future Work](#limitations--future-work)
+---
+
+## Table of contents
+1. [Key features](#key-features)
+2. [Results](#results)
+3. [System architecture](#system-architecture)
+4. [How each block works](#how-each-block-works)
+5. [Repository structure](#repository-structure)
+6. [Requirements](#requirements)
+7. [How to simulate](#how-to-simulate)
+8. [How to run on the FPGA board](#how-to-run-on-the-fpga-board)
+9. [Using your own ECG data](#using-your-own-ecg-data)
+10. [How the results were verified](#how-the-results-were-verified)
+11. [Future work](#future-work)
 12. [References](#references)
+13. [Author](#author)
 
 ---
 
-## Overview
+## Key features
+- Fully hardware pipeline, **no PC, CPU or cloud needed** at run time.
+- **Linear-phase (symmetric) FIR band-pass filter**, 401 taps, 0.5-40 Hz, Q15 coefficients: removes baseline wander and high-frequency noise without distorting the QRS shape.
+- Pan-Tompkins chain: derivative, squaring, 150 ms moving-window integrator (MWI).
+- **Adaptive threshold** (SPKI / NPKI) that follows changes in signal amplitude.
+- **RR-interval classifier** using the last 3 RR intervals (4 heartbeats).
+- Four LEDs, one per class; two switches select the test signal; one button resets the system.
+- MATLAB models of the pipeline, Verilog testbenches, and a ready-to-use XDC for the Nexys A7-100T.
 
-Real-time ECG (electrocardiogram) monitoring requires detecting the **QRS complex** (the sharp spike corresponding to ventricular depolarization, i.e. one heartbeat) and using the time between consecutive beats to determine heart rate and rhythm regularity.
+## Results
+Tested on **all 48 records of the MIT-BIH Arrhythmia Database** (about 30 minutes each, 108,888 heartbeats). The first 10 s of each record are excluded (filter and threshold start-up).
 
-This project implements the classic **Pan-Tompkins algorithm** (Pan & Tompkins, 1985) entirely in synthesizable Verilog, without using any multipliers/dividers where avoidable — all scaling is done using arithmetic bit-shifts (`<<<`, `>>>`) for hardware efficiency. The design is self-contained: it includes its own simulated ECG memory (ROM) so it can be demoed on an FPGA board without needing a live ECG sensor.
+**Patient-level result (arrhythmia or not)**
 
----
+| | With arrhythmia | Without arrhythmia | Total |
+|---|---|---|---|
+| Correctly identified | 41 / 42 | 5 / 6 | 46 / 48 |
+| Accuracy | 97.6 % | 83.3 % | **95.8 %** |
 
-## Features
+## System architecture
 
-- Full 4-stage Pan-Tompkins signal conditioning pipeline (LPF, Derivative, Squaring, Moving Window Integration)
-- Adaptive dual-threshold R-peak detector (signal-peak / noise-peak tracking, per the original 1985 paper)
-- Real-time arrhythmia classification: **Tachycardia**, **Bradycardia**, **Irregular Rhythm**, **Normal**
-- On-board demo mode: 4 pre-recorded ECG patterns selectable via switches, no external hardware required
-- Clock-divided sample-rate generator producing an accurate 360 Hz sampling clock enable from a 100 MHz board clock
-- Button-latched LED output (stable diagnosis snapshot instead of flickering display)
-- Buzzer alert on any abnormal rhythm
-- Separate `SIMULATION` build path for fast testbench simulation vs. real hardware timing
-
----
-
-## System Architecture
-
-```
-                         ┌───────────────────────────┐
-   sw1, sw0  ─────────▶ │   Base Address Selector   │
-                         │ (choose ECG pattern quad) │
-                         └─────────────┬─────────────┘
-                                       │
-                         ┌─────────────▼──────────────┐
-   100 MHz clk ────────▶│  Sample-Rate Generator     │  (360 Hz sample_en)
-                         │  (clock divider, /277778)  │
-                         └─────────────┬──────────────┘
-                                       │ paces every stage below
-                         ┌─────────────▼──────────────┐
-                         │   sim_bram (ECG ROM)       │  raw ecg_in
-                         └─────────────┬──────────────┘
-                                       ▼
-                         ┌─────────────────────────────┐
-                         │   pan_tompkins_processor    │
-                         │  LPF → Derivative → Squaring│
-                         │      → Moving Window Integ. │
-                         └─────────────┬───────────────┘
-                                       │ mwi_out
-                         ┌─────────────▼───────────────┐
-                         │   adaptive_threshold        │
-                         │ (SPKI / NPKI adaptive levels│
-                         └─────────────┬───────────────┘
-                                       │ r_peak_pulse (1 beat event)
-                         ┌─────────────▼──────────────-─┐
-                         │   arrhythmia_classifier      │
-                         │ (RR-interval stopwatch logic)│
-                         └──────┬───────────-───────────┘
-                                │           
-                     led_normal/tachy/    
-                     brady/irregular
-                                │
-                         ┌──────▼──────┐
-   btnc  ──────────────▶│ Latch on    │──▶ Physical LEDs
-                         │ button press│
-                         └─────────────┘
+```mermaid
+flowchart LR
+  A["ECG samples<br/>MIT-BIH, 360 Hz<br/>(Block RAM)"] --> B["FIR band-pass<br/>401 taps, 0.5-40 Hz"]
+  B --> C["Differentiator"]
+  C --> D["Squaring"]
+  D --> E["Moving window<br/>integrator (MWI)"]
+  E --> F["Adaptive threshold<br/>R-peak detector"]
+  F --> G["RR-interval<br/>classifier"]
+  G --> H["LEDs:<br/>Tachy / Brady /<br/>Irregular / Normal"]
 ```
 
----
-
-## File Hierarchy
-
-> Adjust file names below to match your actual repository layout.
+Module hierarchy:
 
 ```
-ecg-pan-tompkins-fpga/
-│
-├── README.md                        # This file
-├── pan_tompkins_paper.pdf            # 📄 Reference paper: Pan & Tompkins,
-│                                      #   "A Real-Time QRS Detection Algorithm", IEEE, 1985
-│
-├── top_pt_system.v                  # Top-level module, board I/O, instantiation
-├── sim_bram.v                        # ECG waveform memory (ROM)
-├── pan_tompkins_processor.v          # LPF + Derivative + Squaring + MWI pipeline
-├── adaptive_threshold.v              # Adaptive R-peak threshold detector
-├── arrhythmia_classifier.v           # RR-interval based rhythm classifier
-├── tb_top_pt_system.v                # Testbench: clock gen, reset, monitors outputs
-│
-├── all_mit_data_101.coe             # ECG waveform data (MIT-BIH record 101), loaded
-│                                      #   into sim_bram via $readmemh (4 quadrants:
-│                                      #   Tachy / Brady / Irregular / Normal)
-├── pins.xdc                          # Xilinx constraints file (clk, sw, btn, led, buzzer)
-└── dump.vcd                          # 🌊 Waveform dump generated after simulation,
-                                       #   viewable in GTKWave
+nexys_top                      board wrapper (BTNC = reset)
+└── top_pt_system              ECG ROM select + 360 Hz sample tick + glue
+    ├── sim_bram               ECG sample memory (loads data2.mem)
+    ├── pan_tompkins_processor FIR -> derivative -> squaring -> MWI
+    │   └── fir_coef_rom       symmetric FIR coefficients (constants)
+    ├── adaptive_threshold     SPKI / NPKI threshold, R-peak pulse
+    └── arrhythmia_classifier  RR intervals -> 4 class flags
 ```
 
----
+Sample timing: a 100 MHz clock is divided by 277,778 to give one 360 Hz sample tick (`sample_en`). In simulation (`SIMULATION` defined) a much faster tick is used so that runs finish quickly.
 
-## Module-by-Module Description
+## How each block works
 
-### 1. `top_pt_system` (Top-Level Module)
+### 1. Input ECG samples (`sim_bram.v`, `data2.mem`)
+`data2.mem` holds **4 blocks of 686 samples** (16-bit hex words, 2744 words in total). Each block is replayed in a loop:
 
-The top module wires every other module together and connects the design to physical board I/O.
+| Switch SW1:SW0 | Block | Signal | LED lit |
+|---|---|---|---|
+| 00 | 0 | Tachycardia | LED0 |
+| 01 | 1 | Bradycardia | LED1 |
+| 10 | 2 | Irregular | LED2 |
+| 11 | 3 | Normal | LED3 |
 
-**Responsibilities:**
-- Generates the system's **360 Hz sample-enable pulse** from the board clock using a clock-divider counter (see [Key Design Parameters](#key-design-parameters))
-- Decodes `sw1`, `sw0` into a `base_address`, selecting which of 4 pre-recorded ECG patterns (Tachycardia / Bradycardia / Irregular / Normal) to play back from ROM
-- Runs an inner counter (0–685) to step through the selected 686-sample waveform, looping continuously
-- Delays `sample_en` by one clock cycle (`sample_en_d1`) to correctly align with the ROM's one-cycle synchronous read latency
-- Instantiates and connects: `sim_bram` → `pan_tompkins_processor` → `adaptive_threshold` → `arrhythmia_classifier`
-- Latches the classifier's live output into the physical LEDs **only while the center button (`btnc`) is held**, so the display shows a stable snapshot rather than constantly flickering
+### 2. FIR band-pass filter (`pan_tompkins_processor.v`, `fir_coff_rom.v`)
+- 401 taps, symmetric: `h[k] = h[400-k]`, so the phase is linear and the QRS shape is preserved. Sum of coefficients = 0 (no DC).
+- Q15 coefficients. Group delay = 200 samples (0.56 s).
+- Folded form: the two mirror samples are added first, then multiplied once, so only **201 multipliers** are needed instead of 401. It is written with plain `*` and `+`.
+- The sum is captured `FIR_WAIT + 1` clocks after each new sample (16 in hardware, 1 in simulation). Samples arrive 277,778 clocks apart, so this is a **multicycle path** (set in `pins.xdc`).
+- Response: about -32 dB at 0.1 Hz, -8 dB at 0.5 Hz (-6 dB at 0.59 Hz), flat (+-0.4 dB) from 1 to 30 Hz, -6 dB at 40 Hz and below -50 dB from 50 Hz.
+- `fir_coff_rom.v` contains the module `fir_coef_rom` (file name and module name differ; this is fine for Vivado).
 
-**Ports:** `clk`, `rst_n`, `btnc`, `sw0`, `sw1` → `led_normal`, `led_tachy`, `led_brady`, `led_irregular`, `buzzer`
+### 3. Differentiator, squaring, MWI
+- Derivative: `y(n) = 2x(n) + x(n-1) - x(n-3) - 2x(n-4)` (emphasises the steep QRS slope).
+- Squaring makes every value positive and enlarges large slopes.
+- Moving-window integrator: `N = 54` samples (150 ms at 360 Hz), output scaled by `>> 6` and saturated to 32 bit.
 
----
+### 4. Adaptive threshold and R-peak detector (`adaptive_threshold.v`)
+The MWI output has one hump per heartbeat and smaller humps from T-waves and noise. Two running averages are kept:
 
-### 2. `sim_bram` (ECG Data Memory)
+- **SPKI**: average height of peaks accepted as heartbeats.
+- **NPKI**: average height of peaks rejected as noise.
 
-A simple synchronous ROM that stores pre-recorded ECG samples, loaded at simulation/synthesis time using `$readmemh` from a hex data file.
+```
+Threshold = NPKI + 0.25 * (SPKI - NPKI)
 
-**Responsibilities:**
-- **Write/load operation:** reads the ECG dataset from a `.mem` hex file into internal memory via `$readmemh`
-- **Read operation:** on every positive clock edge, outputs the memory value stored at the given `addr`, registered (one-cycle read latency — this is why the top module needs `sample_en_d1`)
+peak >  Threshold  ->  heartbeat (R-peak pulse):  SPKI = 0.875*SPKI + 0.125*peak
+peak <= Threshold  ->  noise:                      NPKI = 0.875*NPKI + 0.125*peak
+```
 
-The single memory is split into **4 quadrants** of 686 samples each, one per heart condition, selected by `base_address` from the top module.
+- A peak is confirmed when the MWI falls 12.5 % below its maximum.
+- After a heartbeat, 200 ms (72 samples) are ignored (refractory period).
+- Start-up: the first 480 samples are ignored (filter settling), then the biggest hump seen until sample 1500 (4.2 s) sets `SPKI = max/2`, `NPKI = 0`, `Threshold = max/8`. This is why the LEDs stay off for the first few seconds after reset.
 
----
+### 5. RR-interval classifier (`arrhythmia_classifier.v`)
+RR intervals are counted in samples between two R-peaks. The decision uses the last 3 RR intervals (RR_mean is their average). Heart rate: `HR (BPM) = 60 x 360 / RR (samples)`.
 
-### 3. `pan_tompkins_processor` (DSP Front-End)
-
-Implements the 4-stage signal-conditioning pipeline from the original Pan-Tompkins paper, converting raw ECG into a smoothed "QRS energy" signal.
-
-| Stage | Purpose | Implementation |
+| Class | Condition (checked in this order) | Heart rate |
 |---|---|---|
-| **Low-Pass Filter** | Removes high-frequency/muscle noise | 13-tap delay line + feedback, realizes `H(z) = (1−z⁻⁶)² / (1−z⁻¹)²` |
-| **Derivative** | Highlights the steep slope characteristic of a QRS complex | 5-tap delay line, standard 5-point derivative filter |
-| **Squaring** | Makes all values positive; nonlinearly amplifies large (QRS) values more than small (noise) values | Simple `x × x` |
-| **Moving Window Integration (MWI)** | Smooths the sharp squared-derivative spike into a solid "hump" whose width/height reflects real QRS energy | 30-sample sliding-window running sum ÷ 30 |
+| Irregular | (RR_max - RR_min) > 25 % of RR_mean | varies |
+| Tachycardia | RR_mean < 216 samples (0.6 s) | > 100 BPM |
+| Bradycardia | RR_mean > 360 samples (1.0 s) | < 60 BPM |
+| Normal | otherwise | 60-100 BPM |
 
-All scaling by powers of two (×2, ÷8) is done using bit-shifts (`<<<`, `>>>`) instead of multipliers/dividers, except the final `÷30` averaging step, which is not a power of two and uses a true divider.
+The 25 % test is done without division as `(RR_max - RR_min) * 12 > RR1 + RR2 + RR3`. The decision logic is pipelined in 4 register stages so that it meets 100 MHz timing.
 
-**Ports:** `clk`, `rst_n`, `ecg_in`, `valid_in` → `mwi_out`, `valid_out`
+### 6. Board wrapper (`nexys_top.v`, `pins.xdc`)
+BTNC is the reset (asserted at once, released synchronously). The classifier result drives LED0-LED3 continuously. `pins.xdc` also contains the multicycle-path constraints for the FIR and the squarer.
 
----
+## Repository structure
 
-### 4. `adaptive_threshold` (R-Peak Detection)
+| File | Description |
+|---|---|
+| `README.md` | This file |
+| `A_Real_Time_QRS_Detection_Algorithm.pdf` | Reference paper: Pan and Tompkins (1985) |
+| `ECG_Arrhythmia_Detection_using_Verilog_HDL_...pdf` | Reference paper: ECG arrhythmia detection using Verilog HDL |
+| `FPGA-Based_Real-Time_Heart_Rate_Monitoring...pdf` | Reference paper: FPGA-based real-time heart rate monitoring |
+| `ipfinalposter.pdf` | Project poster |
+| `nexys_top.v` | Board top module (BTNC reset, LED outputs) |
+| `top_pt_system.v` | System top: ECG ROM select, sample tick, module connections |
+| `sim_bram.v` | ECG sample memory, loads `data2.mem` |
+| `pan_tompkins_processor.v` | FIR band-pass, derivative, squaring, MWI |
+| `fir_coff_rom.v` | FIR coefficients (module `fir_coef_rom`) |
+| `adaptive_threshold.v` | SPKI / NPKI adaptive threshold and R-peak pulse |
+| `arrhythmia_classifier.v` | RR-interval classifier, 4 class flags |
+| `tb_top_system.v` | Testbench for `top_pt_system` (runs 4 modes, logs R-peaks, checks LEDs) |
+| `tb_nexys_top.v` | Testbench for `nexys_top` (switches, reset, LEDs) |
+| `pins.xdc` | Pin assignments, clock, multicycle constraints (Nexys A7-100T) |
+| `data2.mem` | ECG samples used by the design (4 blocks x 686 samples) |
+| `data.mem` | Alternative ECG sample file (the design loads `data2.mem` by default) |
+| `waveform.vcd` | Waveform dump from the testbench simulation |
+| `pan-tompkins_matlab_simulation.m` | MATLAB bit-accurate model: FIR, derivative, squaring, MWI, threshold, plots |
+| `threshold-detection and classifier_matlab_simulation.m` | MATLAB model of threshold detection and classification |
 
-Takes the smoothed `mwi_out` signal and decides, sample by sample, whether it represents a genuine heartbeat.
+## Requirements
+- **Vivado 2019.1 or newer** (tested with 2019.1), for simulation and for building the bitstream.
+- **Nexys A7-100T** board (device `xc7a100tcsg324-1`), USB cable.
+- **MATLAB R2018b or newer** with the Signal Processing Toolbox (uses `freqz`, `xline`, `yline`).
+- Optional: **Icarus Verilog** and **GTKWave** for command-line simulation and for viewing `waveform.vcd`.
 
-**Responsibilities:**
-- Maintains two adaptive running-average levels:
-  - `spki` — expected signal (QRS) peak level
-  - `npki` — expected noise peak level
-- Computes a dynamic threshold: `threshold = npki + 0.25 × (spki − npki)` (the exact formula from the 1985 Pan-Tompkins paper)
-- If the input exceeds the threshold **and** a 72-sample refractory period has elapsed since the last detected beat, fires a single-cycle `r_peak_pulse` and updates `spki`
-- If the input stays below threshold, updates `npki` instead
-- The refractory period (72 samples at 360 Hz ≈ 200 ms) prevents double-counting the same beat (e.g. from a T-wave)
+## How to simulate
 
-All averaging weights (7/8, 1/8, 1/4) are implemented with `>>>3` and `>>>2` bit-shifts.
+### A. Vivado simulation
+1. Create a new RTL project for part `xc7a100tcsg324-1`.
+2. **Design sources:** add `nexys_top.v`, `top_pt_system.v`, `sim_bram.v`, `pan_tompkins_processor.v`, `fir_coff_rom.v`, `adaptive_threshold.v`, `arrhythmia_classifier.v` and **`data2.mem`**. (The memory file must be a project source or in the simulation directory, otherwise the ROM stays empty.)
+3. **Simulation sources:** add `tb_top_system.v` (and `tb_nexys_top.v` if you want the board-level test).
+4. **Settings > Simulation > Verilog options:** add the define **`SIMULATION`**. This turns on the fast sample tick. (Never define it for synthesis.)
+5. Set the testbench as the simulation top and run **Run Simulation > Run Behavioral Simulation**, then run until the testbench finishes (`run all`).
+6. Expected result: the console prints every detected R-peak with its RR interval, then for each mode the LED state and `PASS`, ending with `TOTAL FAILS = 0`.
 
-**Ports:** `clk`, `rst_n`, `mwi_in`, `valid_in` → `r_peak_pulse`
+| Mode (SW1 SW0) | Expected LED |
+|---|---|
+| 00 | tachycardia |
+| 01 | bradycardia |
+| 10 | irregular |
+| 11 | normal |
 
----
-
-### 5. `arrhythmia_classifier` (Diagnosis)
-
-Converts individual beat pulses into a rhythm diagnosis by measuring the time between consecutive beats (the **RR interval**).
-
-**Responsibilities:**
-- Clean rising-edge detection on `r_peak_pulse` (`r_peak_edge`) to guarantee exactly one trigger per beat
-- Runs a **sample-based stopwatch** (`sample_counter`), incrementing once per `sample_en` pulse (i.e. at 360 Hz), reset to zero on every detected beat
-- Stores the two most recent RR intervals (`current_rr`, `previous_rr`) for comparison; the first two beats are used only to seed these registers (no diagnosis yet)
-- From the third beat onward, on every beat edge:
-  - `sample_counter < 216` → **Tachycardia** (heart rate > 100 BPM)
-  - `sample_counter > 360` → **Bradycardia** (heart rate < 60 BPM)
-  - RR interval changed by more than **12.5%** from the previous beat → **Irregular Rhythm**
-  - Otherwise → **Normal**
-- Drives `buzzer` combinationally high whenever any abnormal condition (Tachy/Brady/Irregular) is flagged
-
-**Ports:** `clk`, `rst_n`, `sample_en`, `r_peak_pulse` → `led_normal`, `led_tachy`, `led_brady`, `led_irregular`, `buzzer`
-
----
-
-## Key Design Parameters
-
-| Parameter | Value | Derivation |
-|---|---|---|
-| Sampling frequency (Fs) | 360 Hz | Matches the MIT-BIH Arrhythmia Database standard sample rate |
-| Sample-rate clock divider | 277,778 cycles | `100,000,000 Hz / 360 Hz ≈ 277,777.78` → counts 0 to 277777 |
-| Refractory period | 72 samples (≈200 ms) | `72 / 360 Hz = 0.2 s`, the physiological minimum gap between real heartbeats |
-| Threshold blend factor | 25% | `threshold = npki + (spki − npki) >>> 2`, per Pan-Tompkins (1985) |
-| Tachycardia cutoff | 216 samples (100 BPM) | `samples_per_beat = 60 × Fs / BPM = 60 × 360 / 100 = 216` |
-| Bradycardia cutoff | 360 samples (60 BPM) | `60 × 360 / 60 = 360` |
-| Irregularity tolerance | 12.5% RR-interval change | `previous_rr >>> 3` = divide by 8 (hardware-friendly; tunable design choice, not a fixed medical constant) |
-| ECG waveform length per condition | 686 samples | 4 conditions × 686 samples stored contiguously in ROM |
-
----
-
-## Hardware I/O Mapping
-
-| Signal | Direction | Function |
-|---|---|---|
-| `clk` | in | 100 MHz board clock |
-| `rst_n` | in | Active-low reset |
-| `sw0`, `sw1` | in | Select ECG pattern: `00`=Tachy, `01`=Brady, `10`=Irregular, `11`=Normal |
-| `btnc` | in | Hold to latch and display the current diagnosis on LEDs |
-| `led_normal` | out | Lit when rhythm is classified as Normal |
-| `led_tachy` | out | Lit when Tachycardia is detected |
-| `led_brady` | out | Lit when Bradycardia is detected |
-| `led_irregular` | out | Lit when an irregular rhythm is detected |
-| `buzzer` | out | Sounds for any abnormal rhythm (Tachy/Brady/Irregular) |
-
----
-
-## How to Simulate (Icarus Verilog)
-
-This project defines a `` `SIMULATION `` macro that speeds up the sample-rate generator for fast testbench runs (4-cycle divider instead of 277,778).
-
-**1. Compile all source + testbench with the SIMULATION macro defined:** ⚙️
+### B. Icarus Verilog + GTKWave (command line)
+Put `data2.mem` in the folder you run from, then:
 
 ```bash
-iverilog -o design.out -D SIMULATION \
-    top_pt_system.v \
-    sim_bram.v \
-    pan_tompkins_processor.v \
-    adaptive_threshold.v \
-    arrhythmia_classifier.v \
-    tb_top_pt_system.v
+iverilog -DSIMULATION -o sim tb_top_system.v top_pt_system.v sim_bram.v \
+         pan_tompkins_processor.v fir_coff_rom.v adaptive_threshold.v arrhythmia_classifier.v
+vvp sim
+gtkwave waveform.vcd
 ```
 
-**2. Run the compiled simulation:**
+`waveform.vcd` in this repository was produced by the testbench. Open it with GTKWave (GitHub cannot display it) and add the signals `sample_en`, `mwi_to_threshold`, `r_peak_detected` and the four LEDs.
 
-```bash
-vvp design.out
-```
+### C. MATLAB
+1. Open `pan-tompkins_matlab_simulation.m` in MATLAB and press **Run** in the editor. (The file name contains hyphens, so do not call it by typing the name in the command window.)
+2. It prints the filter gain, plots the frequency response, every pipeline stage, and a figure with `mwi_out`, the threshold line, SPKI / NPKI and the `r_peak_pulse`.
+3. `NLOOPS` (default 12) repeats the 686-sample block; the detector needs more than 1500 samples to lock. The x-axis is the sample number (time in seconds = sample / 360).
+4. Run `threshold-detection and classifier_matlab_simulation.m` the same way for the threshold and classification model.
 
-This executes the simulation and prints monitored signals (heartbeat pulses, RR intervals, LED/buzzer states) to the terminal (TCL console if run inside Vivado, or plain terminal if run standalone). If the testbench includes `$dumpfile`/`$dumpvars`, this step also generates `dump.vcd`.
+## How to run on the FPGA board
+1. Create a Vivado project for `xc7a100tcsg324-1` and add the design sources and `data2.mem` (as in the simulation steps, but **do not** define `SIMULATION`).
+2. Set **`nexys_top`** as the top module.
+3. Add **`pins.xdc`** as the constraints file.
+4. Run **Synthesis**, **Implementation** and **Generate Bitstream**.
+5. Check the timing summary: the worst negative slack (WNS) should be **0 or higher**.
+6. Connect the board, open **Hardware Manager**, and program the device.
+7. Using the board:
 
-**3. View waveforms in GTKWave:** 🌊
+| Control | Function |
+|---|---|
+| **BTNC** | Reset |
+| **SW1, SW0** | Select the ECG block: 00 tachycardia, 01 bradycardia, 10 irregular, 11 normal |
+| **LED0** | Tachycardia |
+| **LED1** | Bradycardia |
+| **LED2** | Irregular |
+| **LED3** | Normal |
 
-```bash
-gtkwave dump.vcd
-```
+- After a reset the LEDs stay off for roughly **5-10 seconds** (the detector first trains for 4.2 s, then needs 4 heartbeats).
+- **After changing the switches, press BTNC** so the detector learns the new signal.
 
-> **Note:** Make sure the ECG data file (`all_mit_data_101.coe`) path referenced inside `sim_bram.v`'s `$readmemh` call is correct relative to where you invoke `vvp` from, or use an absolute path.
+Pin map used in `pins.xdc`: clock E3, BTNC N17, SW0 J15, SW1 L16, LED0 H17, LED1 K15, LED2 J13, LED3 N14.
 
----
+## Using your own ECG data
+`sim_bram.v` loads `data2.mem`, which must contain **4 blocks of 686 samples**, one 16-bit hexadecimal value per line (4 hex digits). The values are raw ECG ADC samples (MIT-BIH uses 0-2047 with the baseline near 1024). The block order is tachycardia, bradycardia, irregular, normal. Each block is replayed in a loop, so choose segments whose end and start have similar levels.
 
-## How to Run on FPGA Hardware
+To use a different block length, change the `686` constants and the base addresses in `top_pt_system.v` and the memory size in `sim_bram.v`. The MATLAB model reads its ECG data from the hexadecimal table at the top of the file, so replace that table with your own samples to test other signals.
 
-1. Create a new project in your FPGA vendor toolchain (e.g. Xilinx Vivado).
-2. Add all `.v` source files and `all_mit_data_101.coe` to the project.
-3. **Do not** define `SIMULATION` for the synthesis run — leave it undefined so the design uses the real 277,778-cycle divider for accurate 360 Hz timing on hardware.
-4. Add `pins.xdc` to map `clk`, `sw0`/`sw1`, `btnc`, `led_*`, and `buzzer` to the correct physical pins for your board.
-5. Synthesize, implement, and generate the bitstream.
-6. Program the FPGA board. 🔌
-7. Use `sw0`/`sw1` to select an ECG pattern, and hold `btnc` to view the live diagnosis on the LEDs; the buzzer will sound automatically for any abnormal rhythm.
+The MIT-BIH database itself is **not** included in this repository; it can be downloaded from PhysioNet.
 
----
+## How the results were verified
+- **Verilog simulation:** the testbenches run all four modes, log every detected R-peak with its RR interval and check that the correct LED is lit (`TOTAL FAILS = 0`).
+- **MATLAB model:** the whole chain (FIR band-pass, derivative, squaring, MWI, adaptive threshold) is modelled bit-accurately in MATLAB and plots every stage. Its detected R-peaks were checked against the Verilog simulation.
+- **Full database:** the Verilog simulation output (`mwi_out` and the detected R-peaks) was compared sample by sample with a bit-accurate software model of the same design and was identical. That model was then run on all 48 MIT-BIH records, using the MIT-BIH annotations as ground truth, to obtain the accuracy numbers above.
+- **Hardware:** the design was programmed to the Nexys A7-100T and each of the four modes gives the expected LED.
 
-## Design Notes & Hardware-Efficiency Tricks
-
-- **No multipliers/dividers where avoidable:** every filter coefficient and averaging weight (×2, ÷8, ÷4) is implemented using arithmetic shift operators (`<<<`, `>>>`), which cost nothing in FPGA fabric compared to real multiplier/divider hardware. The only true divider in the design is the `÷30` in the moving window integrator, since 30 is not a power of two.
-- **Single-cycle pulse discipline:** both `r_peak_pulse` and `r_peak_edge` are guaranteed one-clock-wide pulses (achieved by resetting to 0 every cycle by default, or explicit edge detection), avoiding double-counting of the same event.
-- **Enable-driven design, not multiple clock domains:** rather than generating a physically slower clock, the design keeps one fast clock and uses a `sample_en` enable signal — the standard, FPGA-recommended way to implement a slower effective sample rate.
-- **Pipeline latency awareness:** `sample_en_d1` exists specifically to compensate for the ROM's one-cycle synchronous read latency, ensuring the DSP pipeline is fed correctly time-aligned data.
-
----
-
-## Limitations / Future Work
-
-- The design plays back **pre-recorded ECG patterns** from ROM rather than accepting a live ADC input; adding a real-time ECG front-end (ADC + interface) would make this a fully live monitor.
-- No "search-back" mechanism (present in the original Pan-Tompkins paper) to retroactively lower the threshold if no beat is found for too long — could be added to reduce missed-beat rate.
-- The 12.5% irregularity threshold is a fixed, hardware-friendly design choice (`>>>3`) rather than one calibrated against a labeled arrhythmia dataset — could be tuned/validated against MIT-BIH annotations for improved clinical accuracy.
-- LED output only updates while a button is held; a future revision could add a hold/latch toggle or a small display for continuous readout.
-
----
+## Future work
+- Accept a patient's ECG report as an image, extract the waveform with image processing, convert it to digital samples and run the same pipeline.
+- Live ECG input (analog front end and ADC) instead of stored samples.
+- A larger number of patients and a held-out test set.
 
 ## References
+1. J. Pan and W. J. Tompkins, "A real-time QRS detection algorithm," *IEEE Trans. Biomed. Eng.*, vol. BME-32, no. 3, pp. 230-236, Mar. 1985.
+2. E. V. N. Lakshmi, M. Niharika, K. Pooja, and B. Tejaswini, "ECG arrhythmia detection using Verilog HDL and Pan-Tompkins algorithm," *IJEDR*, vol. 14, no. 2, Apr. 2026.
+3. P. A. Rani, T. Keerthi, M. C. Chinnaaiah, S. Varsha, S. Pragna, and Lokesh, "FPGA-based real-time heart rate monitoring and arrhythmia detection using Verilog," in *Proc. 2025 Global Conf. Inf. Technol. Commun. Netw. (GITCON)*, Belagavi, India, Aug. 2025, doi: 10.1109/GITCON65266.2025.11376850.
 
-- 📄 J. Pan and W. J. Tompkins, **"A Real-Time QRS Detection Algorithm,"** *IEEE Transactions on Biomedical Engineering*, vol. BME-32, no. 3, pp. 230–236, 1985. (Included in this repo as `pan_tompkins_paper.pdf`)
-- MIT-BIH Arrhythmia Database — standard reference ECG dataset (360 Hz sampling rate), used to inform this design's timing parameters and as the source of `all_mit_data_101.coe`.
+The three papers are included as PDF files in this repository.
+
+## Author
+**Tirth Andhariya** (202404001), Dhirubhai Ambani University
+Mentor: Prof. Yash Agarwal
